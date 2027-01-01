@@ -33,7 +33,7 @@ if (!g.rudeBashHooks) {
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => process.exit(130));
 }
 
-// Put the repo on PATH so commands can run `rude apropos` and `rude doc`.
+// Put the repo on PATH so commands can run this same `rude`.
 const env = { ...process.env, PATH: `${join(import.meta.dir, "..")}:${process.env.PATH}` };
 
 export default (rude: Rude) => {

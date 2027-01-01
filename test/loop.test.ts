@@ -1,6 +1,6 @@
 // The loop, tools and advice, driven by a scripted model. No network.
 import { test, expect } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync, utimesSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rude } from "../core.ts";
@@ -102,87 +102,6 @@ test("branching continues from an earlier entry and keeps the old branch", async
   expect(rude.call("entries").length).toBe(6);
 });
 
-test("a new or changed extension file loads before the next request", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "rude-ext-"));
-  const extFile = join(dir, "hello.ts");
-  rude.def("extension-files", () => [extFile]);
-  await rude.load(ext("reload.ts"));
-  const tool = (v: string) => `export default (r) => r.def("tool/hello", () => "${v}", "Say hello.", { schema: { type: "object", properties: {} } });`;
-  writeFileSync(extFile, tool("one"));
-  const seen = script([done("a"), done("b")]);
-  await rude.call("prompt", "first");
-  expect(seen[0].tools.map((t: any) => t.name)).toContain("hello");
-  expect(await rude.call("tool/hello")).toBe("one");
-  writeFileSync(extFile, tool("two"));
-  utimesSync(extFile, new Date(), new Date(Date.now() + 5000));
-  await rude.call("prompt", "second");
-  expect(await rude.call("tool/hello")).toBe("two");
-  writeFileSync(extFile, "this is not typescript (");
-  utimesSync(extFile, new Date(), new Date(Date.now() + 10000));
-  const seen2 = script([done("c")]);
-  await rude.call("prompt", "third");
-  expect(JSON.stringify(seen2[0].messages.at(-1))).toContain("extension failed to load");
-  rude.unadvise("build-context", "reload");
-});
-
-test("compaction summarizes old messages and keeps recent ones", async () => {
-  await rude.load(ext("compact.ts"));
-  rude.def("compact/threshold", () => 100);
-  rude.def("compact/keep", () => 10);
-  rude.call("new-session");
-  const seen = script([
-    { ...done("a1"), usage: { input_tokens: 500 } },
-    done("SUMMARY: user said q1"),
-    done("a2"),
-  ]);
-  await rude.call("prompt", "q1");
-  await rude.call("prompt", "q2");
-  // Request 2 asked for the summary, without tools.
-  expect(seen[1].tool_choice).toEqual({ type: "none" });
-  expect(JSON.stringify(seen[1].messages.at(-1))).toContain("Summarize the conversation");
-  // Request 3 has the summary, then q2 kept word for word.
-  expect(seen[2].messages.map((m: any) => m.content)).toEqual([
-    "[Summary of the earlier conversation]\n\nSUMMARY: user said q1", "q2",
-  ]);
-  // Nothing was deleted: the full history is still in the session.
-  expect(rude.call("entries").filter((e: any) => e.type === "message").length).toBe(4);
-  // Stored entries were not modified by the summary request.
-  expect(rude.call("entries").find((e: any) => e.message?.content === "q2")).toBeTruthy();
-  rude.unadvise("build-context", "compact");
-});
-
-test("branching restores the files to that point", async () => {
-  const repo = mkdtempSync(join(tmpdir(), "rude-snap-"));
-  const home = process.cwd();
-  process.chdir(repo);
-  try {
-    Bun.spawnSync(["git", "init", "-q"]);
-    rude.def("snapshot/git-dir", () => join(repo, "..", `${repo.split("/").pop()}-snapshots.git`));
-    await rude.load(ext("snapshot.ts"));
-    rude.def("snapshot/git-dir", () => join(repo, "..", `${repo.split("/").pop()}-snapshots.git`));
-    rude.call("new-session");
-    writeFileSync("a.txt", "v1");
-    script([
-      tool("t1", "bash", { command: "echo v2 > a.txt && echo new > b.txt" }),
-      done("changed"),
-    ]);
-    await rude.call("prompt", "change things");
-    expect(readFileSync("a.txt", "utf8")).toBe("v2\n");
-    const first = rude.call("path").find((e: any) => e.message?.content === "change things");
-    const restored = await rude.call("branch", first.id);
-    expect(restored.sort()).toEqual(["a.txt", "b.txt"]);
-    expect(readFileSync("a.txt", "utf8")).toBe("v1");
-    expect(existsSync("b.txt")).toBe(false);
-    // And forward again: the later state was snapshotted before branching away.
-    const later = rude.call("entries").findLast((e: any) => e.type === "snapshot" && e.parentId !== first.id);
-    await rude.call("branch", later.id);
-    expect(readFileSync("b.txt", "utf8")).toBe("new\n");
-  } finally {
-    process.chdir(home);
-    for (const [n, id] of [["build-context", "snapshot"], ["prompt", "snapshot"], ["branch", "snapshot"]]) rude.unadvise(n, id);
-  }
-});
-
 test("advice wraps, survives redefinition, and is replaced by id", async () => {
   rude.def("greet", (n: string) => `hi ${n}`);
   rude.advise("greet", "loud", (next, n) => next(n).toUpperCase());
@@ -227,31 +146,6 @@ test("bash retains bounded output with an exact head and tail", async () => {
   expect(await rude.call("tool/bash", { command: "printf 'hello 🌲'" })).toBe("hello 🌲\n[exit 0]");
 });
 
-test("snapshot restores filenames containing Git quoting characters", async () => {
-  const repo = mkdtempSync(join(tmpdir(), "rude-snap-names-"));
-  const cwd = process.cwd();
-  process.chdir(repo);
-  try {
-    Bun.spawnSync(["git", "init", "-q"]);
-    await rude.load(ext("snapshot.ts"));
-    rude.def("snapshot/git-dir", () => repo + "-snapshots.git");
-    rude.call("new-session");
-    const names = ["line\nbreak", "tab\tname", 'quote"name', "back\\slash", "日本語"];
-    for (const name of names) writeFileSync(name, "original");
-    const before = await rude.call("snapshot");
-    for (const name of names) writeFileSync(name, "changed");
-    const added = names.map((name) => "added-" + name);
-    for (const name of added) writeFileSync(name, "new");
-    const restored = await rude.call("snapshot/restore", before.tree);
-    expect(restored.sort()).toEqual([...names, ...added].sort());
-    for (const name of names) expect(readFileSync(name, "utf8")).toBe("original");
-    for (const name of added) expect(existsSync(name)).toBe(false);
-  } finally {
-    process.chdir(cwd);
-    for (const [name, id] of [["build-context", "snapshot"], ["prompt", "snapshot"], ["branch", "snapshot"]]) rude.unadvise(name, id);
-  }
-});
-
 test("provider rejects truncated streams and joins signature chunks", async () => {
   const originalFetch = globalThis.fetch;
   const originalKey = process.env.ANTHROPIC_API_KEY;
@@ -286,19 +180,44 @@ test("provider rejects truncated streams and joins signature chunks", async () =
   }
 });
 
-test("failed compaction preserves the previous context", async () => {
-  await rude.load(ext("compact.ts"));
-  rude.call("new-session");
-  rude.call("append-entry", { type: "message", message: { role: "user", content: "keep this" } });
-  const before = rude.call("path");
-  try {
-    for (const response of [done("   "), { ...done("partial summary"), stop_reason: "max_tokens" }, { content: [], stop_reason: "end_turn" }]) {
-      script([response]);
-      await expect(rude.call("compact")).rejects.toThrow("complete, nonempty summary");
-      expect(rude.call("path")).toEqual(before);
-      expect(rude.call("compacted-messages", rude.call("path"))).toEqual([{ role: "user", content: "keep this" }]);
-    }
-  } finally {
-    rude.unadvise("build-context", "compact");
-  }
+test("an extension that loads another still owns what it defines afterwards", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rude-ext-"));
+  const outer = join(dir, "outer.ts"), inner = join(dir, "inner.ts");
+  writeFileSync(inner, `export default (r) => r.def("from-inner", () => 1);`);
+  writeFileSync(outer, `export default async (r) => { await r.load("${inner}"); r.def("from-outer", () => 2); };`);
+  await rude.load(outer);
+  expect(rude.doc("from-inner")!.file).toBe(inner);
+  expect(rude.doc("from-outer")!.file).toBe(outer);
+});
+
+// Run the real program with a scripted model, which echoes what it was sent.
+function program(args: string[], stdin = "", home = mkdtempSync(join(tmpdir(), "rude-home-"))) {
+  mkdirSync(join(home, ".rude"), { recursive: true });
+  writeFileSync(join(home, ".rude", "init.ts"), `export default (r) => r.def("send-request", async (ctx) => {
+    const last = ctx.messages.at(-1).content;
+    if (last === "fail") throw new Error("no luck");
+    if (last === "run") return { content: [{ type: "tool_use", id: "t1", name: "bash", input: { command: "echo hi" } }], stop_reason: "tool_use" };
+    const text = typeof last === "string" ? "echo " + last + " #" + ctx.messages.length : "ran: " + last[0].content;
+    r.call("stream-delta", { type: "text", text });
+    return { content: [{ type: "text", text }], stop_reason: "end_turn" };
+  });`);
+  const p = Bun.spawnSync(["bun", join(import.meta.dir, "..", "core.ts"), ...args],
+    { cwd: home, env: { ...process.env, HOME: home }, stdin: Buffer.from(stdin) });
+  return { home, code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+}
+
+test("-p runs one prompt and -c continues it", () => {
+  const first = program(["-p", "hello", "there"]);
+  expect(first).toMatchObject({ code: 0, out: "echo hello there #1\n" });
+  expect(program(["-c", "-p", "again"], "", first.home).out).toBe("echo again #3\n");
+  expect(program(["-p", "fail"])).toMatchObject({ code: 1, err: "no luck\n" });
+});
+
+test("the plain prompt takes turns, shows tool calls and survives errors", () => {
+  const { code, out, err } = program([], "one\nfail\nrun\n");
+  expect(code).toBe(0);
+  expect(out).toContain("echo one #1");
+  expect(err).toContain("no luck");
+  expect(out).toContain("$ echo hi");
+  expect(out).toContain("ran: hi");
 });

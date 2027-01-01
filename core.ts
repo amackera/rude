@@ -83,12 +83,13 @@ let version = 0;
 
 /** Load an extension file: its default export is called with the rude API. */
 export async function load(file: string) {
+  const outer = loading; // an extension can load others
   loading = file;
   try {
     const mod = await import(`${file}?v=${++version}`);
     await mod.default?.(rude);
   } finally {
-    loading = "";
+    loading = outer;
   }
 }
 
